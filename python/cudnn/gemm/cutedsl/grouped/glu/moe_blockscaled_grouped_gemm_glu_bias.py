@@ -891,16 +891,29 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             c1 = cutlass.Int32(1)
             c0 = cutlass.Int64(0)
             c1_64 = 1
-            if cutlass.const_expr(b_major_mode == OperandMajorMode.K):
-                b_template_stride = (b_stride_size, c1_64, c0)
+            # When descriptors are prebuilt (streaming signal + discrete weights + gate_then_up),
+            # using static (N, K, 1) from d/a for the host TMA template avoids a dynamic 5-D
+            # paired_glu_sfb_view / interleaved_glu_view lowering crash in CuTeDSL 4.8.
+            _dn = cute.size(d.shape, mode=[1]) * 2
+            _dk = cute.size(a.shape, mode=[1])
+            _use_static_tmpl = cutlass.const_expr(
+                self.descriptors_prebuilt and self.glu_layout == "gate_then_up" and isinstance(_dn, int) and isinstance(_dk, int)
+            )
+            if cutlass.const_expr(_use_static_tmpl):
+                _bn, _bk, _bl = _dn, _dk, 1
+                _bs = _bk if b_major_mode == OperandMajorMode.K else _bn
+                b_template_stride = (_bs, c1_64, 0) if cutlass.const_expr(b_major_mode == OperandMajorMode.K) else (c1_64, _bs, 0)
             else:
-                b_template_stride = (c1_64, b_stride_size, c0)
-            b_template_layout = cute.make_layout((n, k, c1), stride=b_template_stride)
+                _bn, _bk, _bl = n, k, c1
+                b_template_stride = (
+                    (b_stride_size, c1_64, c0) if cutlass.const_expr(b_major_mode == OperandMajorMode.K) else (c1_64, b_stride_size, c0)
+                )
+            b_template_layout = cute.make_layout((_bn, _bk, _bl), stride=b_template_stride)
             b_ptr_typed = cute.make_ptr(self.b_dtype, b.toint(), AddressSpace.gmem, assumed_align=16)
             b = cute.make_tensor(b_ptr_typed, b_template_layout)
 
             sfb_ptr_typed = cute.make_ptr(self.sf_dtype, sfb.toint(), AddressSpace.gmem, assumed_align=16)
-            sfb_layout = blockscaled_utils.tile_atom_to_shape_SF((n, k, c1), self.sf_vec_size)
+            sfb_layout = blockscaled_utils.tile_atom_to_shape_SF((_bn, _bk, _bl), self.sf_vec_size)
             sfb = cute.make_tensor(sfb_ptr_typed, sfb_layout)
 
         if cutlass.const_expr(self.glu_layout == "gate_then_up"):
@@ -1103,7 +1116,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             b_n, b_k, b_l = cute.shape(b)
             sched_expert_shape = (self.expert_cnt, cute.size(b_n), cute.size(b_k))
         else:
-            sched_n = cute.size(c.shape, mode=[1]) if cutlass.const_expr(self.generate_c) else cute.size(d.shape, mode=[1]) * 2
+            sched_n = cute.size(d.shape, mode=[1]) * 2
             sched_k = cute.size(a.shape, mode=[1])
             sched_expert_shape = (
                 self.expert_cnt,
