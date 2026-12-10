@@ -33,6 +33,7 @@ from ..moe_persistent_scheduler import (
     MoEWorkTileInfo,
 )
 from ..moe_utils import (
+    acquire_tma_desc,
     MoEWeightMode,
     TensormapWorkspace,
     store_tma_desc,
@@ -145,6 +146,8 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         device_layout: bool = False,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         mma_tile_m = mma_tiler_mn[0]
         if self.FIX_PAD_SIZE % mma_tile_m != 0:
@@ -228,8 +231,14 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             raise ValueError("device_layout requires streaming_signal_capacity")
         if self.use_streaming_signal_sched:
             check_dynamic_sched_cluster_shape(use_2cta_instrs, cluster_shape_mn)
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.device_layout = device_layout
-        if use_pdl and (weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and not self.use_streaming_signal_sched)):
+        if use_pdl and ((weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt) or (use_dynamic_sched and not self.use_streaming_signal_sched and not descriptors_prebuilt)):
             raise ValueError(
                 "use_pdl=True: the host launch puts helper_kernel (discrete B descriptors, dynamic claim counter reset) "
                 "right before this kernel, so the helper would be its programmatic primary, which it waits for only at exit. "
@@ -517,7 +526,7 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             store_tma_desc(tma_atom_b, workspace.get_ptr("b", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -659,7 +668,10 @@ class MoEGroupedGemmGluBiasBf16Kernel:
             self.epi_tile,
         )
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
+        _need_helper = cutlass.const_expr(
+            (self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt)
+            or (self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_prebuilt)
+        )
         if cutlass.const_expr(_need_helper):
             _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
             _helper_args = (
@@ -679,13 +691,21 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # ---- Grid computation via MoE scheduler ----
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
             b_n, b_k, b_l = cute.shape(b)
             sched_expert_shape = (self.expert_cnt, cute.size(b_n), cute.size(b_k))
         else:
-            sched_expert_shape = (self.expert_cnt, n, k)
+            sched_n = cute.size(c.shape, mode=[1]) if cutlass.const_expr(self.generate_c) else cute.size(d.shape, mode=[1]) * 2
+            sched_k = cute.size(a.shape, mode=[1])
+            sched_expert_shape = (
+                self.expert_cnt,
+                sched_n if isinstance(sched_n, int) else n,
+                sched_k if isinstance(sched_k, int) else k,
+            )
 
         if cutlass.const_expr(self.use_streaming_signal_sched):
             sched_params = MoEInputBlockSignalSchedulerParams(
@@ -1245,6 +1265,12 @@ class MoEGroupedGemmGluBiasBf16Kernel:
         #
         if warp_idx == self.tma_warp_id:
             ext = self._make_extension(workspace_ptr)
+            desc_workspace = (
+                TensormapWorkspace(workspace_ptr, ["b"])
+                if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE)
+                else None
+            )
+            last_acquired_expert = cutlass.Int32(-1)
 
             ab_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_ab_stage)
 
@@ -1274,6 +1300,10 @@ class MoEGroupedGemmGluBiasBf16Kernel:
                 # Get per-expert real tensors + TMA desc ptrs via extension
                 real_a, _ = ext.get_gmem_tensor("a", mA_mkl, padded_offsets, work_tile_info)
                 real_b, desc_ptr_b = ext.get_gmem_tensor("b", mB_nkl, padded_offsets, work_tile_info)
+                if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+                    if work_tile_info.expert_idx != last_acquired_expert:
+                        acquire_tma_desc(desc_workspace.get_ptr("b", work_tile_info.expert_idx))
+                        last_acquired_expert = work_tile_info.expert_idx
 
                 # local_tile on per-expert tensors
                 gA_mkl = cute.local_tile(

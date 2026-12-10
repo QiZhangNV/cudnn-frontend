@@ -39,6 +39,7 @@ from ..moe_persistent_scheduler import (
     MoEWorkTileInfo,
 )
 from ..moe_utils import (
+    acquire_tma_desc,
     MoEWeightMode,
     TensormapWorkspace,
     store_tma_desc,
@@ -149,6 +150,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         streaming_signal_capacity: Optional[int] = None,
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         # Validate FIX_PAD_SIZE compatibility with tile size
         mma_tile_m = mma_tiler_mn[0]
@@ -162,15 +165,22 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
         if act_func not in ["dswiglu", "dgeglu"]:
             raise ValueError(f"Invalid activation function: {act_func}")
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.init_streaming_input_signal(
             streaming_signal_capacity,
             use_dynamic_sched=use_dynamic_sched,
             use_2cta_instrs=use_2cta_instrs,
             cluster_shape_mn=cluster_shape_mn,
-            unmet_requirement=None if weight_mode == MoEWeightMode.DENSE else "dense weights",
+            unmet_requirement=None if (weight_mode == MoEWeightMode.DENSE or descriptors_prebuilt or descriptors_only) else "dense weights",
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
-            launches_helper=weight_mode == MoEWeightMode.DISCRETE or (use_dynamic_sched and streaming_signal_capacity is None),
+            launches_helper=(weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt)
+            or (use_dynamic_sched and streaming_signal_capacity is None and not descriptors_prebuilt),
         )
 
         self.glu_layout = validate_glu_layout(glu_layout)
@@ -441,7 +451,7 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
             store_tma_desc(tma_atom_b, workspace.get_ptr("b", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -666,7 +676,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
 
         # Initialize per-expert B TMA descriptors in workspace
         b_smem_layout = cute.slice_(self.b_smem_layout_staged, (None, None, None, 0))
-        _need_helper = cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched))
+        _need_helper = cutlass.const_expr(
+            (self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt)
+            or (self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_prebuilt)
+        )
         if cutlass.const_expr(_need_helper):
             _helper_grid_x = self.expert_cnt if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE) else 1
             _helper_args = (
@@ -686,6 +699,8 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # Launch the main kernel
         self.kernel(
@@ -1461,6 +1476,12 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
         #
         if warp_idx == self.tma_warp_id:
             ext = self._make_extension(workspace_ptr)
+            desc_workspace = (
+                TensormapWorkspace(workspace_ptr, ["b"])
+                if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE)
+                else None
+            )
+            last_acquired_expert = cutlass.Int32(-1)
 
             ab_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_ab_stage)
 
@@ -1489,6 +1510,10 @@ class MoEGroupedGemmDgluDbiasBf16Kernel(StreamingInputSignalMixin):
                 # Get per-expert real tensors + TMA desc ptrs via extension
                 real_a, _ = ext.get_gmem_tensor("a", mA_mkl, padded_offsets, work_tile_info)
                 real_b, desc_ptr_b = ext.get_gmem_tensor("b", mB_nkl, padded_offsets, work_tile_info)
+                if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+                    if work_tile_info.expert_idx != last_acquired_expert:
+                        acquire_tma_desc(desc_workspace.get_ptr("b", work_tile_info.expert_idx))
+                        last_acquired_expert = work_tile_info.expert_idx
 
                 # local_tile on per-expert tensors
                 gA_mkl = cute.local_tile(real_a, cute.slice_(self.mma_tiler, (None, 0, None)), (None, None, None))

@@ -38,6 +38,7 @@ from ..moe_persistent_scheduler import (
 )
 from ..canonical import kernel_facing_b, kernel_facing_mx, kernel_facing_prob
 from ..moe_utils import (
+    acquire_tma_desc,
     compute_expert_token_range,
     MoEWeightMode,
     TensormapWorkspace,
@@ -286,6 +287,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         use_pdl: bool = False,
         launch_pdl_dependents_at_entry: bool = False,
         compact_sfa_sf_warp: bool = False,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
         """Initializes the configuration for a Blackwell blockscaled grouped GEMM GLU kernel.
 
@@ -332,19 +335,27 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             raise ValueError("use_single_group_runtime_offsets requires exactly one expert")
         if not isinstance(weight_mode, MoEWeightMode):
             raise TypeError(f"weight_mode must be a MoEWeightMode, got {type(weight_mode)}")
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.init_streaming_input_signal(
             streaming_signal_capacity,
             use_dynamic_sched=use_dynamic_sched,
             use_2cta_instrs=use_2cta_instrs,
             cluster_shape_mn=cluster_shape_mn,
             unmet_requirement=(
-                None if weight_mode == MoEWeightMode.DENSE and not use_single_group_runtime_offsets else "dense weights and padded_offsets in global memory"
+                None
+                if not use_single_group_runtime_offsets and (weight_mode == MoEWeightMode.DENSE or descriptors_prebuilt or descriptors_only)
+                else "dense weights (or prebuilt discrete descriptors) and padded_offsets in global memory"
             ),
             device_layout=device_layout,
             use_pdl=use_pdl,
             launch_pdl_dependents_at_entry=launch_pdl_dependents_at_entry,
-            # Discrete weights always launch the helper; the dynamic counter reset also needs no scheduler_counter (__call__).
-            launches_helper=weight_mode == MoEWeightMode.DISCRETE,
+            # Discrete weights launch the helper unless descriptors were prebuilt by a descriptors_only launch.
+            launches_helper=weight_mode == MoEWeightMode.DISCRETE and not descriptors_prebuilt,
         )
         check_compact_sfa_options(compact_sfa_sf_warp, sf_vec_size, use_2cta_instrs, cluster_shape_mn)
         self.compact_sfa_sf_warp = compact_sfa_sf_warp
@@ -760,7 +771,7 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
             store_tma_desc(tma_atom_sfb, workspace.get_ptr("sfb", expert_idx))
 
         # The signal scheduler's counter is reset by the caller together with signal[].
-        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched):
+        if cutlass.const_expr(self.use_dynamic_sched and not self.use_streaming_signal_sched and not self.descriptors_only):
             if expert_idx == cutlass.Int32(0):
                 sched_counter = cute.make_tensor(
                     self._get_sched_counter_ptr(workspace_ptr),
@@ -1057,7 +1068,8 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
 
         # ---- Helper kernel: TMA desc init (discrete) + sched counter reset (dynamic) ----
         _need_helper = cutlass.const_expr(
-            self.weight_mode == MoEWeightMode.DISCRETE or (self.use_dynamic_sched and not self.use_streaming_signal_sched and scheduler_counter is None)
+            (self.weight_mode == MoEWeightMode.DISCRETE and not self.descriptors_prebuilt)
+            or (self.use_dynamic_sched and not self.use_streaming_signal_sched and scheduler_counter is None and not self.descriptors_prebuilt)
         )
         reject_pdl_behind_helper(self.use_pdl, _need_helper, "streaming_signal_capacity, or a scheduler_counter that the caller resets")
         if cutlass.const_expr(_need_helper):
@@ -1083,13 +1095,21 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                 stream=stream,
                 min_blocks_per_mp=1,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # ---- Grid computation via MoE scheduler ----
         if cutlass.const_expr(self.weight_mode == MoEWeightMode.DENSE):
             b_n, b_k, b_l = cute.shape(b)
             sched_expert_shape = (self.expert_cnt, cute.size(b_n), cute.size(b_k))
         else:
-            sched_expert_shape = (self.expert_cnt, n, k)
+            sched_n = cute.size(c.shape, mode=[1]) if cutlass.const_expr(self.generate_c) else cute.size(d.shape, mode=[1]) * 2
+            sched_k = cute.size(a.shape, mode=[1])
+            sched_expert_shape = (
+                self.expert_cnt,
+                sched_n if isinstance(sched_n, int) else n,
+                sched_k if isinstance(sched_k, int) else k,
+            )
 
         sched_params = self.make_streaming_input_sched_params(sched_expert_shape, self.cta_tile_shape_mnk, self.cluster_shape_mn, self.use_dynamic_sched)
         self.sched_params, grid = compute_grid(
@@ -2001,6 +2021,12 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
         #
         if warp_idx == self.tma_warp_id:
             ext = self._make_extension(workspace_ptr)
+            desc_workspace = (
+                TensormapWorkspace(workspace_ptr, ["b", "sfb"])
+                if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE)
+                else None
+            )
+            last_acquired_expert = cutlass.Int32(-1)
 
             ab_producer_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Producer, self.num_ab_stage)
 
@@ -2043,6 +2069,11 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                         real_sfb = cute.domain_offset((0, 0, work_tile_info.expert_idx), real_sfb)
                 else:
                     real_sfb, desc_ptr_sfb = ext.get_gmem_tensor("sfb", mSFB_nkl, padded_offsets, work_tile_info)
+                if cutlass.const_expr(self.weight_mode == MoEWeightMode.DISCRETE):
+                    if work_tile_info.expert_idx != last_acquired_expert:
+                        acquire_tma_desc(desc_workspace.get_ptr("b", work_tile_info.expert_idx))
+                        acquire_tma_desc(desc_workspace.get_ptr("sfb", work_tile_info.expert_idx))
+                        last_acquired_expert = work_tile_info.expert_idx
 
                 # local_tile on per-expert tensors
                 gA_mkl = cute.local_tile(

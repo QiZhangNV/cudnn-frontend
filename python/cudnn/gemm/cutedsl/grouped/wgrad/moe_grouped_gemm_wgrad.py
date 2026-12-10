@@ -46,6 +46,7 @@ from ..moe_persistent_scheduler import (
     MoEWorkTileInfo,
 )
 from ..moe_utils import (
+    acquire_tma_desc,
     MoEWeightMode,
     WGradInputOrder,
     WgradTensormapConstructor,
@@ -211,16 +212,24 @@ class MoEGroupedGemmWgradBF16Kernel:
         launch_pdl_dependents_at_entry: bool = False,
         pdl_mode: str = "wait_at_start",
         streaming_signal_rows: int = 0,
+        descriptors_only: bool = False,
+        descriptors_prebuilt: bool = False,
     ):
+        if descriptors_only and descriptors_prebuilt:
+            raise ValueError("descriptors_only and descriptors_prebuilt are mutually exclusive")
+        if descriptors_only and use_pdl:
+            raise ValueError("descriptors_only runs without PDL")
         if pdl_mode not in PDL_MODES:
             raise ValueError(f"pdl_mode must be one of {PDL_MODES}, got {pdl_mode!r}")
         wait_at_exit = pdl_mode == "trigger_then_wait_at_exit"
         if wait_at_exit and (not use_pdl or launch_pdl_dependents_at_entry):
             raise ValueError(f"pdl_mode={pdl_mode!r} requires use_pdl and sets the trigger itself (no launch_pdl_dependents_at_entry)")
-        if wait_at_exit and (input_order != WGradInputOrder.Tensor2D or weight_mode != MoEWeightMode.DENSE):
+        if wait_at_exit and (input_order != WGradInputOrder.Tensor2D or (weight_mode != MoEWeightMode.DENSE and not descriptors_prebuilt)):
             raise ValueError(f"pdl_mode={pdl_mode!r}: the kernel reads the descriptors its helper kernel writes; use Tensor2D input and dense output")
         if not isinstance(streaming_signal_rows, int) or streaming_signal_rows < 0:
             raise ValueError(f"streaming_signal_rows must be a non-negative int, got {streaming_signal_rows!r}")
+        self.descriptors_only = descriptors_only
+        self.descriptors_prebuilt = descriptors_prebuilt
         self.expert_cnt = expert_cnt
         self.acc_dtype = acc_dtype
         self.use_2cta_instrs = use_2cta_instrs
@@ -564,9 +573,11 @@ class MoEGroupedGemmWgradBF16Kernel:
             a_op_helper = None
             b_op_helper = None
 
-        needs_descriptors = self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE
+        needs_descriptors = (
+            self.input_order == WGradInputOrder.TensorRagged or self.weight_mode == MoEWeightMode.DISCRETE
+        ) and not self.descriptors_prebuilt
         # A caller's scheduler_counter leaves the helper no counter to reset.
-        needs_counter_reset = self.atomic_counter_claim and not self._caller_counter
+        needs_counter_reset = self.atomic_counter_claim and not self._caller_counter and not self.descriptors_prebuilt
         if cutlass.const_expr((needs_descriptors or needs_counter_reset) and self._wait_at_exit):
             raise ValueError(
                 "pdl_mode='trigger_then_wait_at_exit' with atomic_counter_claim needs a caller's scheduler_counter: "
@@ -596,6 +607,8 @@ class MoEGroupedGemmWgradBF16Kernel:
                 min_blocks_per_mp=1,
                 use_pdl=self.use_pdl,
             )
+        if cutlass.const_expr(self.descriptors_only):
+            return
 
         # Build A, B, C TMA atoms AFTER the helper kernel launch.
         # make_tiled_tma_atom_*() stores smem_layout on the TMA op object.
@@ -731,7 +744,7 @@ class MoEGroupedGemmWgradBF16Kernel:
             expert_idx = cute.arch.block_idx()[0]
             ctor.construct_and_write(expert_idx)
         # A caller's scheduler_counter is never reset here: launches sharing it split one tile list.
-        if cutlass.const_expr(self.atomic_counter_claim and not self._caller_counter):
+        if cutlass.const_expr(self.atomic_counter_claim and not self._caller_counter and not self.descriptors_only):
             if cute.arch.block_idx()[0] == cutlass.Int32(0):
                 counter = cute.make_tensor(self._get_sched_counter_ptr(workspace_ptr), cute.make_layout(1))
                 counter[0] = cutlass.Int32(0)
@@ -995,6 +1008,7 @@ class MoEGroupedGemmWgradBF16Kernel:
             sched_pipeline.consumer_release(sched_consumer_state)
             sched_consumer_state.advance()
 
+            last_acquired_expert = cutlass.Int32(-1)
             while work_tile_info.is_valid_tile:
                 k_tile_cnt = work_tile_info.k_tile_cnt
                 ext.update_expert_info(offs, work_tile_info.expert_idx)
@@ -1011,6 +1025,12 @@ class MoEGroupedGemmWgradBF16Kernel:
                     offs,
                     work_tile_info,
                 )
+                if work_tile_info.expert_idx != last_acquired_expert:
+                    if cutlass.const_expr(desc_ptr_a is not None):
+                        acquire_tma_desc(desc_workspace.get_ptr("a", work_tile_info.expert_idx))
+                    if cutlass.const_expr(desc_ptr_b is not None):
+                        acquire_tma_desc(desc_workspace.get_ptr("b", work_tile_info.expert_idx))
+                    last_acquired_expert = work_tile_info.expert_idx
 
                 gA_mkl = cute.local_tile(
                     real_a,
@@ -1209,6 +1229,7 @@ class MoEGroupedGemmWgradBF16Kernel:
             sched_pipeline.consumer_release(sched_consumer_state)
             sched_consumer_state.advance()
 
+            last_acquired_expert = cutlass.Int32(-1)
             while work_tile_info.is_valid_tile:
                 k_tile_cnt = work_tile_info.k_tile_cnt
                 ext.update_expert_info(offs, work_tile_info.expert_idx)
@@ -1219,6 +1240,10 @@ class MoEGroupedGemmWgradBF16Kernel:
                     offs,
                     work_tile_info,
                 )
+                if work_tile_info.expert_idx != last_acquired_expert:
+                    if cutlass.const_expr(desc_ptr_c is not None):
+                        acquire_tma_desc(desc_workspace.get_ptr("c", work_tile_info.expert_idx))
+                    last_acquired_expert = work_tile_info.expert_idx
 
                 gC_mnl = cute.local_tile(
                     real_c,
