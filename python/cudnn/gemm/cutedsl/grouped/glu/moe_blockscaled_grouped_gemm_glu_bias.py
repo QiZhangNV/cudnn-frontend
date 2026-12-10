@@ -723,8 +723,9 @@ class BlockScaledMoEGroupedGemmGluBiasKernel(StreamingInputSignalMixin, CompactS
                 cute.make_ptr(cutlass.Int64, ptrs_sfb.toint(), AddressSpace.gmem, assumed_align=8), cute.make_layout((self.expert_cnt,))
             )
 
-            c1 = cutlass.Int32(1)
-            c0 = cutlass.Int64(0)
+            _static_l = cutlass.const_expr(self.descriptors_only and self.glu_layout == "gate_then_up")
+            c1 = 1 if cutlass.const_expr(_static_l) else cutlass.Int32(1)
+            c0 = 0 if cutlass.const_expr(_static_l) else cutlass.Int64(0)
             c1_64 = 1
             if cutlass.const_expr(b_major_mode == OperandMajorMode.K):
                 stride_n = b_stride_size
