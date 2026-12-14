@@ -736,7 +736,10 @@ class GroupedGemmGluBlockScaledAPI(APIBase):
             )
             self._not_implemented_error_if(n % 256 != 0 or self.mma_tiler_mn[1] != 256, "gate_then_up GLU requires N divisible by 256 and tile_N=256")
             self._not_implemented_error_if(self.b_major != "k", "gate_then_up GLU requires K-major weights")
-            self._not_implemented_error_if(self.act_func != "swiglu", "gate_then_up GLU currently supports swiglu only")
+            self._not_implemented_error_if(
+                self.act_func not in ("swiglu", "situglu"),
+                "gate_then_up GLU currently supports swiglu and situglu only",
+            )
             self._not_implemented_error_if(
                 self.c_dtype not in (None, torch.bfloat16) or self.d_dtype != (torch.float8_e4m3fn if is_mxfp8 else torch.bfloat16),
                 "gate_then_up GLU requires BF16 saved C, E4M3 D for MXFP8, and BF16 D for NVFP4",

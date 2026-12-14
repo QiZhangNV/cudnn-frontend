@@ -548,8 +548,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
 
         n_out = 2 * n
         if self.glu_layout == "gate_then_up":
-            if self.act_func != "dswiglu":
-                raise NotImplementedError("gate_then_up dGLU currently supports dswiglu only")
+            if self.act_func not in ("dswiglu", "dsituglu"):
+                raise NotImplementedError("gate_then_up dGLU currently supports dswiglu and dsituglu only")
             if self._is_rubin_kernel and (self.mma_tiler_mn[1] != 256 or self.mma_tiler_mn[0] == 512):
                 raise NotImplementedError("Rubin gate_then_up dGLU requires tile N=256 without M512 B-reuse")
             canonical_mxfp8 = self.a_desc.dtype == torch.float8_e4m3fn and self.sf_vec_size == 32 and self.sfa_desc.dtype == torch.float8_e8m0fnu
@@ -812,8 +812,8 @@ class GroupedGemmDgluBlockScaledAPI(APIBase):
         if self.h_desc is not None or self.sfh_col_desc is not None:
             self._value_error_if(self.h_desc is None or self.sfh_col_desc is None, "sample_h and sample_sfh_col must be given together")
             self._value_error_if(
-                self.act_func != "dswiglu" or not self.generate_sfd,
-                "sample_h requires dswiglu and an MXFP8 D (FP8 D with E8M0 scales)",
+                self.act_func not in ("dswiglu", "dsituglu") or not self.generate_sfd,
+                "sample_h requires dswiglu or dsituglu and an MXFP8 D (FP8 D with E8M0 scales)",
             )
             self._value_error_if(n % 128 != 0, f"sample_h requires N divisible by 128, got N={n}")
             self._check_tensor_shape(self.h_desc, (tensor_m, n, 1), "h")
